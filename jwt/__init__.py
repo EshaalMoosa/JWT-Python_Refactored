@@ -7,6 +7,7 @@ from .api_jws import (
     unregister_algorithm,
 )
 from .api_jwt import PyJWT, decode, decode_complete, encode
+from .interfaces import JWSBackend, JWKSerializable 
 from .exceptions import (
     DecodeError,
     ExpiredSignatureError,
@@ -49,6 +50,8 @@ __all__ = [
     "PyJWKClient",
     "PyJWK",
     "PyJWKSet",
+     "JWSBackend",      
+    "JWKSerializable",
     "decode",
     "decode_complete",
     "encode",

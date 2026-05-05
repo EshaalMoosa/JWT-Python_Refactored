@@ -1,0 +1,47 @@
+digraph "packages_JWT" {
+rankdir=BT
+charset="utf-8"
+"jwt" [color="black", label=<jwt>, shape="box", style="solid"];
+"jwt.algorithms" [color="black", label=<jwt.algorithms>, shape="box", style="solid"];
+"jwt.api_jwk" [color="black", label=<jwt.api_jwk>, shape="box", style="solid"];
+"jwt.api_jws" [color="black", label=<jwt.api_jws>, shape="box", style="solid"];
+"jwt.api_jwt" [color="black", label=<jwt.api_jwt>, shape="box", style="solid"];
+"jwt.exceptions" [color="black", label=<jwt.exceptions>, shape="box", style="solid"];
+"jwt.help" [color="black", label=<jwt.help>, shape="box", style="solid"];
+"jwt.jwk_set_cache" [color="black", label=<jwt.jwk_set_cache>, shape="box", style="solid"];
+"jwt.jwks_client" [color="black", label=<jwt.jwks_client>, shape="box", style="solid"];
+"jwt.types" [color="black", label=<jwt.types>, shape="box", style="solid"];
+"jwt.utils" [color="black", label=<jwt.utils>, shape="box", style="solid"];
+"jwt.warnings" [color="black", label=<jwt.warnings>, shape="box", style="solid"];
+"jwt" -> "jwt.api_jwk" [arrowhead="open", arrowtail="none"];
+"jwt" -> "jwt.api_jws" [arrowhead="open", arrowtail="none"];
+"jwt" -> "jwt.api_jwt" [arrowhead="open", arrowtail="none"];
+"jwt" -> "jwt.exceptions" [arrowhead="open", arrowtail="none"];
+"jwt" -> "jwt.jwks_client" [arrowhead="open", arrowtail="none"];
+"jwt" -> "jwt.warnings" [arrowhead="open", arrowtail="none"];
+"jwt.algorithms" -> "jwt.exceptions" [arrowhead="open", arrowtail="none"];
+"jwt.algorithms" -> "jwt.types" [arrowhead="open", arrowtail="none"];
+"jwt.algorithms" -> "jwt.utils" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwk" -> "jwt.algorithms" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwk" -> "jwt.exceptions" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwk" -> "jwt.types" [arrowhead="open", arrowtail="none"];
+"jwt.api_jws" -> "jwt.algorithms" [arrowhead="open", arrowtail="none"];
+"jwt.api_jws" -> "jwt.api_jwk" [arrowhead="open", arrowtail="none"];
+"jwt.api_jws" -> "jwt.exceptions" [arrowhead="open", arrowtail="none"];
+"jwt.api_jws" -> "jwt.utils" [arrowhead="open", arrowtail="none"];
+"jwt.api_jws" -> "jwt.warnings" [arrowhead="open", arrowtail="none"];
+"jwt.api_jws" -> "jwt.warnings" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwt" -> "jwt.algorithms" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwt" -> "jwt.api_jwk" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwt" -> "jwt.api_jws" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwt" -> "jwt.exceptions" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwt" -> "jwt.types" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwt" -> "jwt.warnings" [arrowhead="open", arrowtail="none"];
+"jwt.api_jwt" -> "jwt.warnings" [arrowhead="open", arrowtail="none"];
+"jwt.jwk_set_cache" -> "jwt.api_jwk" [arrowhead="open", arrowtail="none"];
+"jwt.jwks_client" -> "jwt.api_jwk" [arrowhead="open", arrowtail="none"];
+"jwt.jwks_client" -> "jwt.api_jwt" [arrowhead="open", arrowtail="none"];
+"jwt.jwks_client" -> "jwt.exceptions" [arrowhead="open", arrowtail="none"];
+"jwt.jwks_client" -> "jwt.jwk_set_cache" [arrowhead="open", arrowtail="none"];
+"jwt.api_jws" -> "jwt.types" [arrowhead="open", arrowtail="none", style="dashed"];
+}

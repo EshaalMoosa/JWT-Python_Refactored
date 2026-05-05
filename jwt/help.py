@@ -1,3 +1,15 @@
+"""
+jwt/help.py
+-----------
+Diagnostic utility for generating bug-report information.
+
+Usage::
+
+    python -m jwt.help
+"""
+
+from __future__ import annotations
+
 import json
 import platform
 import sys
@@ -7,15 +19,19 @@ from . import __version__ as pyjwt_version
 try:
     import cryptography
 
-    cryptography_version = cryptography.__version__
+    CRYPTOGRAPHY_VERSION = cryptography.__version__
 except ModuleNotFoundError:
-    cryptography_version = ""
+    CRYPTOGRAPHY_VERSION = ""
 
 
 def info() -> dict[str, dict[str, str]]:
     """
     Generate information for a bug report.
+
     Based on the requests package help utility module.
+
+    :returns: A nested dict with platform, implementation, cryptography,
+              and pyjwt version information.
     """
     try:
         platform_info = {
@@ -52,7 +68,7 @@ def info() -> dict[str, dict[str, str]]:
             "name": implementation,
             "version": implementation_version,
         },
-        "cryptography": {"version": cryptography_version},
+        "cryptography": {"version": CRYPTOGRAPHY_VERSION},
         "pyjwt": {"version": pyjwt_version},
     }
 

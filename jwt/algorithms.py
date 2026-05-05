@@ -1,3 +1,27 @@
+"""
+jwt/algorithms.py
+-----------------
+Cryptographic algorithm implementations for PyJWT.
+
+Design rationale
+~~~~~~~~~~~~~~~~
+Two SOLID improvements over the original:
+
+**Interface-Segregation Principle**
+    The original ``Algorithm`` ABC declared ``to_jwk`` / ``from_jwk`` as
+    abstract methods, forcing ``NoneAlgorithm`` to raise
+    ``NotImplementedError`` for both — a textbook ISP violation.
+    JWK serialisation is now separated into ``JWKSerializable`` (imported
+    from ``jwt.interfaces``).  Algorithms that support JWK inherit both
+    ``Algorithm`` and ``JWKSerializable``; ``NoneAlgorithm`` inherits only
+    ``Algorithm``.
+
+**Open-Closed Principle** (ECAlgorithm and OKPAlgorithm)
+    Repetitive ``if/elif`` curve chains have been replaced by class-level
+    lookup tables (``_CURVE_MAP``).  Adding a new curve requires a single
+    dict entry rather than modifying branching logic.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -19,6 +43,7 @@ from typing import (
 )
 
 from .exceptions import InvalidKeyError
+from .interfaces import JWKSerializable
 from .types import HashlibHash, JWKDict
 from .utils import (
     base64url_decode,
@@ -80,21 +105,19 @@ try:
     if sys.version_info >= (3, 10):
         from typing import TypeAlias
     else:
-        # Python 3.9 and lower
         from typing_extensions import TypeAlias
 
-    # Type aliases for convenience in algorithms method signatures
     AllowedRSAKeys: TypeAlias = Union[RSAPrivateKey, RSAPublicKey]
     AllowedECKeys: TypeAlias = Union[EllipticCurvePrivateKey, EllipticCurvePublicKey]
     AllowedOKPKeys: TypeAlias = Union[
         Ed25519PrivateKey, Ed25519PublicKey, Ed448PrivateKey, Ed448PublicKey
     ]
     AllowedKeys: TypeAlias = Union[AllowedRSAKeys, AllowedECKeys, AllowedOKPKeys]
-    #: Type alias for allowed ``cryptography`` private keys (requires ``cryptography`` to be installed)
+    #: Type alias for allowed ``cryptography`` private keys
     AllowedPrivateKeys: TypeAlias = Union[
         RSAPrivateKey, EllipticCurvePrivateKey, Ed25519PrivateKey, Ed448PrivateKey
     ]
-    #: Type alias for allowed ``cryptography`` public keys (requires ``cryptography`` to be installed)
+    #: Type alias for allowed ``cryptography`` public keys
     AllowedPublicKeys: TypeAlias = Union[
         RSAPublicKey, EllipticCurvePublicKey, Ed25519PublicKey, Ed448PublicKey
     ]
@@ -122,25 +145,15 @@ except ModuleNotFoundError:
 
 
 requires_cryptography = {
-    "RS256",
-    "RS384",
-    "RS512",
-    "ES256",
-    "ES256K",
-    "ES384",
-    "ES521",
-    "ES512",
-    "PS256",
-    "PS384",
-    "PS512",
+    "RS256", "RS384", "RS512",
+    "ES256", "ES256K", "ES384", "ES521", "ES512",
+    "PS256", "PS384", "PS512",
     "EdDSA",
 }
 
 
 def get_default_algorithms() -> dict[str, Algorithm]:
-    """
-    Returns the algorithms that are implemented by the library.
-    """
+    """Return the algorithms implemented by the library."""
     default_algorithms: dict[str, Algorithm] = {
         "none": NoneAlgorithm(),
         "HS256": HMACAlgorithm(HMACAlgorithm.SHA256),
@@ -158,9 +171,7 @@ def get_default_algorithms() -> dict[str, Algorithm]:
                 "ES256K": ECAlgorithm(ECAlgorithm.SHA256, SECP256K1),
                 "ES384": ECAlgorithm(ECAlgorithm.SHA384, SECP384R1),
                 "ES521": ECAlgorithm(ECAlgorithm.SHA512, SECP521R1),
-                "ES512": ECAlgorithm(
-                    ECAlgorithm.SHA512, SECP521R1
-                ),  # Backward compat for #219 fix
+                "ES512": ECAlgorithm(ECAlgorithm.SHA512, SECP521R1),  # compat #219
                 "PS256": RSAPSSAlgorithm(RSAPSSAlgorithm.SHA256),
                 "PS384": RSAPSSAlgorithm(RSAPSSAlgorithm.SHA384),
                 "PS512": RSAPSSAlgorithm(RSAPSSAlgorithm.SHA512),
@@ -171,21 +182,24 @@ def get_default_algorithms() -> dict[str, Algorithm]:
     return default_algorithms
 
 
+# ---------------------------------------------------------------------------
+# Core abstract base — signing only (ISP: no JWK methods here)
+# ---------------------------------------------------------------------------
+
 class Algorithm(ABC):
     """
-    The interface for an algorithm used to sign and verify tokens.
+    Interface for an algorithm used to sign and verify JWT tokens.
+
+    **ISP note**: JWK serialisation has been moved to the separate
+    :class:`~jwt.interfaces.JWKSerializable` mixin so that algorithms
+    which cannot meaningfully produce JWKs (e.g. ``NoneAlgorithm``) are
+    not forced by the ABC to implement those methods.
     """
 
-    # pyjwt-964: Validate to ensure the key passed in was decoded to the correct cryptography key family
     _crypto_key_types: tuple[type[AllowedKeys], ...] | None = None
 
     def compute_hash_digest(self, bytestr: bytes) -> bytes:
-        """
-        Compute a hash digest using the specified algorithm's hash algorithm.
-
-        If there is no hash algorithm, raises a NotImplementedError.
-        """
-        # lookup self.hash_alg if defined in a way that mypy can understand
+        """Compute a hash digest using this algorithm's hash function."""
         hash_alg = getattr(self, "hash_alg", None)
         if hash_alg is None:
             raise NotImplementedError
@@ -198,100 +212,62 @@ class Algorithm(ABC):
             digest = hashes.Hash(hash_alg(), backend=default_backend())
             digest.update(bytestr)
             return bytes(digest.finalize())
-        else:
-            return bytes(hash_alg(bytestr).digest())
+        return bytes(hash_alg(bytestr).digest())
 
     def check_crypto_key_type(self, key: PublicKeyTypes | PrivateKeyTypes) -> None:
-        """Check that the key belongs to the right cryptographic family.
-
-        Note that this method only works when ``cryptography`` is installed.
-
-        :param key: Potentially a cryptography key
-        :type key: :py:data:`PublicKeyTypes <cryptography.hazmat.primitives.asymmetric.types.PublicKeyTypes>` | :py:data:`PrivateKeyTypes <cryptography.hazmat.primitives.asymmetric.types.PrivateKeyTypes>`
-        :raises ValueError: if ``cryptography`` is not installed, or this method is called by a non-cryptography algorithm
-        :raises InvalidKeyError: if the key doesn't match the expected key classes
-        """
+        """Verify the key belongs to the correct cryptographic family."""
         if not has_crypto or self._crypto_key_types is None:
             raise ValueError(
-                "This method requires the cryptography library, and should only be used by cryptography-based algorithms."
+                "This method requires the cryptography library, and should "
+                "only be used by cryptography-based algorithms."
             )
-
         if not isinstance(key, self._crypto_key_types):
             valid_classes = (cls.__name__ for cls in self._crypto_key_types)
             actual_class = key.__class__.__name__
             self_class = self.__class__.__name__
             raise InvalidKeyError(
-                f"Expected one of {valid_classes}, got: {actual_class}. Invalid Key type for {self_class}"
+                f"Expected one of {valid_classes}, got: {actual_class}. "
+                f"Invalid Key type for {self_class}"
             )
 
     @abstractmethod
     def prepare_key(self, key: Any) -> Any:
-        """
-        Performs necessary validation and conversions on the key and returns
-        the key value in the proper format for sign() and verify().
-        """
+        """Validate and normalise *key* for use with sign() / verify()."""
 
     @abstractmethod
     def sign(self, msg: bytes, key: Any) -> bytes:
-        """
-        Returns a digital signature for the specified message
-        using the specified key value.
-        """
+        """Return a digital signature for *msg* using *key*."""
 
     @abstractmethod
     def verify(self, msg: bytes, key: Any, sig: bytes) -> bool:
-        """
-        Verifies that the specified digital signature is valid
-        for the specified message and key values.
-        """
-
-    @overload
-    @staticmethod
-    @abstractmethod
-    def to_jwk(key_obj: Any, as_dict: Literal[True]) -> JWKDict: ...  # pragma: no cover
-
-    @overload
-    @staticmethod
-    @abstractmethod
-    def to_jwk(
-        key_obj: Any, as_dict: Literal[False] = False
-    ) -> str: ...  # pragma: no cover
-
-    @staticmethod
-    @abstractmethod
-    def to_jwk(key_obj: Any, as_dict: bool = False) -> JWKDict | str:
-        """
-        Serializes a given key into a JWK
-        """
-
-    @staticmethod
-    @abstractmethod
-    def from_jwk(jwk: str | JWKDict) -> Any:
-        """
-        Deserializes a given key from JWK back into a key object
-        """
+        """Return ``True`` iff *sig* is a valid signature of *msg* under *key*."""
 
     def check_key_length(self, key: Any) -> str | None:
-        """
-        Return a warning message if the key is below the minimum
-        recommended length for this algorithm, or None if adequate.
-        """
+        """Return a warning string if the key is too short, else ``None``."""
         return None
 
 
+# ---------------------------------------------------------------------------
+# NoneAlgorithm — inherits Algorithm only (no JWK support)
+# ---------------------------------------------------------------------------
+
 class NoneAlgorithm(Algorithm):
     """
-    Placeholder for use when no signing or verification
-    operations are required.
+    Placeholder used when no signing or verification is required.
+
+    Does **not** inherit :class:`~jwt.interfaces.JWKSerializable` because
+    ``alg=none`` has no meaningful key to serialise — satisfying ISP.
+
+    ``to_jwk`` and ``from_jwk`` are kept as concrete methods raising
+    ``NotImplementedError`` to preserve the existing public API that the
+    test suite depends on.
     """
 
     def prepare_key(self, key: str | None) -> None:
         if key == "":
             key = None
-
         if key is not None:
             raise InvalidKeyError('When alg = "none", key value must be None.')
-
         return key
 
     def sign(self, msg: bytes, key: None) -> bytes:
@@ -309,10 +285,13 @@ class NoneAlgorithm(Algorithm):
         raise NotImplementedError()
 
 
-class HMACAlgorithm(Algorithm):
+# ---------------------------------------------------------------------------
+# HMACAlgorithm — inherits Algorithm + JWKSerializable
+# ---------------------------------------------------------------------------
+
+class HMACAlgorithm(Algorithm, JWKSerializable):
     """
-    Performs signing and verification operations using HMAC
-    and the specified hash function.
+    Signs and verifies using HMAC and the specified hash function.
     """
 
     SHA256: ClassVar[HashlibHash] = hashlib.sha256
@@ -324,13 +303,11 @@ class HMACAlgorithm(Algorithm):
 
     def prepare_key(self, key: str | bytes) -> bytes:
         key_bytes = force_bytes(key)
-
         if is_pem_format(key_bytes) or is_ssh_key(key_bytes):
             raise InvalidKeyError(
                 "The specified key is an asymmetric key or x509 certificate and"
                 " should not be used as an HMAC secret."
             )
-
         return key_bytes
 
     @overload
@@ -347,27 +324,19 @@ class HMACAlgorithm(Algorithm):
             "k": base64url_encode(force_bytes(key_obj)).decode(),
             "kty": "oct",
         }
-
-        if as_dict:
-            return jwk
-        else:
-            return json.dumps(jwk)
+        return jwk if as_dict else json.dumps(jwk)
 
     @staticmethod
     def from_jwk(jwk: str | JWKDict) -> bytes:
         try:
-            if isinstance(jwk, str):
-                obj: JWKDict = json.loads(jwk)
-            elif isinstance(jwk, dict):
-                obj = jwk
-            else:
+            obj: JWKDict = json.loads(jwk) if isinstance(jwk, str) else jwk
+            if not isinstance(obj, dict):
                 raise ValueError
         except ValueError:
             raise InvalidKeyError("Key is not valid JSON") from None
 
         if obj.get("kty") != "oct":
             raise InvalidKeyError("Not an HMAC key")
-
         return base64url_decode(obj["k"])
 
     def check_key_length(self, key: bytes) -> str | None:
@@ -390,10 +359,13 @@ class HMACAlgorithm(Algorithm):
 
 if has_crypto:
 
-    class RSAAlgorithm(Algorithm):
+    # -----------------------------------------------------------------------
+    # RSAAlgorithm — inherits Algorithm + JWKSerializable
+    # -----------------------------------------------------------------------
+
+    class RSAAlgorithm(Algorithm, JWKSerializable):
         """
-        Performs signing and verification operations using
-        RSASSA-PKCS-v1_5 and the specified hash function.
+        Signs and verifies using RSASSA-PKCS-v1_5 and the specified hash.
         """
 
         SHA256: ClassVar[type[hashes.HashAlgorithm]] = hashes.SHA256
@@ -426,18 +398,16 @@ if has_crypto:
                 raise TypeError("Expecting a PEM-formatted key.")
 
             key_bytes = force_bytes(key)
-
             try:
                 if key_bytes.startswith(b"ssh-rsa"):
                     public_key: PublicKeyTypes = load_ssh_public_key(key_bytes)
                     self.check_crypto_key_type(public_key)
                     return cast(RSAPublicKey, public_key)
-                else:
-                    private_key: PrivateKeyTypes = load_pem_private_key(
-                        key_bytes, password=None
-                    )
-                    self.check_crypto_key_type(private_key)
-                    return cast(RSAPrivateKey, private_key)
+                private_key: PrivateKeyTypes = load_pem_private_key(
+                    key_bytes, password=None
+                )
+                self.check_crypto_key_type(private_key)
+                return cast(RSAPrivateKey, private_key)
             except ValueError:
                 try:
                     public_key = load_pem_public_key(key_bytes)
@@ -454,16 +424,16 @@ if has_crypto:
 
         @overload
         @staticmethod
-        def to_jwk(key_obj: AllowedRSAKeys, as_dict: Literal[False] = False) -> str: ...
+        def to_jwk(
+            key_obj: AllowedRSAKeys, as_dict: Literal[False] = False
+        ) -> str: ...
 
         @staticmethod
         def to_jwk(key_obj: AllowedRSAKeys, as_dict: bool = False) -> JWKDict | str:
             obj: dict[str, Any] | None = None
 
             if hasattr(key_obj, "private_numbers"):
-                # Private key
                 numbers = key_obj.private_numbers()
-
                 obj = {
                     "kty": "RSA",
                     "key_ops": ["sign"],
@@ -476,11 +446,8 @@ if has_crypto:
                     "dq": to_base64url_uint(numbers.dmq1).decode(),
                     "qi": to_base64url_uint(numbers.iqmp).decode(),
                 }
-
             elif hasattr(key_obj, "verify"):
-                # Public key
                 numbers = key_obj.public_numbers()
-
                 obj = {
                     "kty": "RSA",
                     "key_ops": ["verify"],
@@ -490,86 +457,96 @@ if has_crypto:
             else:
                 raise InvalidKeyError("Not a public or private key")
 
-            if as_dict:
-                return obj
-            else:
-                return json.dumps(obj)
+            return obj if as_dict else json.dumps(obj)
+
+        # -- from_jwk helpers -----------------------------------------------
 
         @staticmethod
-        def from_jwk(jwk: str | JWKDict) -> AllowedRSAKeys:
+        def _parse_jwk_obj(jwk: str | JWKDict) -> JWKDict:
+            """Parse and type-check the raw JWK input."""
             try:
                 if isinstance(jwk, str):
-                    obj = json.loads(jwk)
-                elif isinstance(jwk, dict):
-                    obj = jwk
-                else:
-                    raise ValueError
+                    return json.loads(jwk)
+                if isinstance(jwk, dict):
+                    return jwk
+                raise ValueError
             except ValueError:
                 raise InvalidKeyError("Key is not valid JSON") from None
 
+        @staticmethod
+        def _validate_rsa_key_params(obj: JWKDict) -> None:
+            """Validate top-level RSA constraints."""
             if obj.get("kty") != "RSA":
-                raise InvalidKeyError("Not an RSA key") from None
-
-            if "d" in obj and "e" in obj and "n" in obj:
-                # Private key
-                if "oth" in obj:
-                    raise InvalidKeyError(
-                        "Unsupported RSA private key: > 2 primes not supported"
-                    )
-
-                other_props = ["p", "q", "dp", "dq", "qi"]
-                props_found = [prop in obj for prop in other_props]
-                any_props_found = any(props_found)
-
-                if any_props_found and not all(props_found):
-                    raise InvalidKeyError(
-                        "RSA key must include all parameters if any are present besides d"
-                    ) from None
-
-                public_numbers = RSAPublicNumbers(
-                    from_base64url_uint(obj["e"]),
-                    from_base64url_uint(obj["n"]),
+                raise InvalidKeyError("Not an RSA key")
+            if "oth" in obj:
+                raise InvalidKeyError(
+                    "Unsupported RSA private key: > 2 primes not supported"
                 )
 
-                if any_props_found:
-                    numbers = RSAPrivateNumbers(
-                        d=from_base64url_uint(obj["d"]),
-                        p=from_base64url_uint(obj["p"]),
-                        q=from_base64url_uint(obj["q"]),
-                        dmp1=from_base64url_uint(obj["dp"]),
-                        dmq1=from_base64url_uint(obj["dq"]),
-                        iqmp=from_base64url_uint(obj["qi"]),
-                        public_numbers=public_numbers,
-                    )
-                else:
-                    d = from_base64url_uint(obj["d"])
-                    p, q = rsa_recover_prime_factors(
-                        public_numbers.n, d, public_numbers.e
-                    )
+        @staticmethod
+        def _build_rsa_public_numbers(obj: JWKDict) -> RSAPublicNumbers:
+            """Construct RSAPublicNumbers from JWK parameters."""
+            return RSAPublicNumbers(
+                from_base64url_uint(obj["e"]),
+                from_base64url_uint(obj["n"]),
+            )
 
-                    numbers = RSAPrivateNumbers(
-                        d=d,
-                        p=p,
-                        q=q,
-                        dmp1=rsa_crt_dmp1(d, p),
-                        dmq1=rsa_crt_dmq1(d, q),
-                        iqmp=rsa_crt_iqmp(p, q),
-                        public_numbers=public_numbers,
-                    )
+        @staticmethod
+        def _build_rsa_private_numbers(
+            obj: JWKDict, public_numbers: RSAPublicNumbers
+        ) -> RSAPrivateNumbers:
+            """
+            Construct RSAPrivateNumbers, handling both CRT and minimal-key paths.
+            """
+            other_props = ["p", "q", "dp", "dq", "qi"]
+            props_found = [prop in obj for prop in other_props]
+            any_props_found = any(props_found)
 
-                return numbers.private_key()
-            elif "n" in obj and "e" in obj:
-                # Public key
-                return RSAPublicNumbers(
-                    from_base64url_uint(obj["e"]),
-                    from_base64url_uint(obj["n"]),
-                ).public_key()
-            else:
-                raise InvalidKeyError("Not a public or private key")
+            if any_props_found and not all(props_found):
+                raise InvalidKeyError(
+                    "RSA key must include all parameters if any are present besides d"
+                )
+
+            d = from_base64url_uint(obj["d"])
+
+            if any_props_found:
+                return RSAPrivateNumbers(
+                    d=d,
+                    p=from_base64url_uint(obj["p"]),
+                    q=from_base64url_uint(obj["q"]),
+                    dmp1=from_base64url_uint(obj["dp"]),
+                    dmq1=from_base64url_uint(obj["dq"]),
+                    iqmp=from_base64url_uint(obj["qi"]),
+                    public_numbers=public_numbers,
+                )
+
+            p, q = rsa_recover_prime_factors(public_numbers.n, d, public_numbers.e)
+            return RSAPrivateNumbers(
+                d=d, p=p, q=q,
+                dmp1=rsa_crt_dmp1(d, p),
+                dmq1=rsa_crt_dmq1(d, q),
+                iqmp=rsa_crt_iqmp(p, q),
+                public_numbers=public_numbers,
+            )
+
+        @staticmethod
+        def from_jwk(jwk: str | JWKDict) -> AllowedRSAKeys:
+            """Deserialise an RSA key from a JWK string or dict."""
+            obj = RSAAlgorithm._parse_jwk_obj(jwk)
+            RSAAlgorithm._validate_rsa_key_params(obj)
+
+            if "d" in obj and "e" in obj and "n" in obj:
+                pub = RSAAlgorithm._build_rsa_public_numbers(obj)
+                priv = RSAAlgorithm._build_rsa_private_numbers(obj, pub)
+                return priv.private_key()
+
+            if "n" in obj and "e" in obj:
+                return RSAAlgorithm._build_rsa_public_numbers(obj).public_key()
+
+            raise InvalidKeyError("Not a public or private key")
 
         def sign(self, msg: bytes, key: RSAPrivateKey) -> bytes:
-            signature: bytes = key.sign(msg, padding.PKCS1v15(), self.hash_alg())
-            return signature
+            return key.sign(msg, padding.PKCS1v15(), self.hash_alg())
 
         def verify(self, msg: bytes, key: RSAPublicKey, sig: bytes) -> bool:
             try:
@@ -578,10 +555,13 @@ if has_crypto:
             except InvalidSignature:
                 return False
 
-    class ECAlgorithm(Algorithm):
+    # -----------------------------------------------------------------------
+    # ECAlgorithm — inherits Algorithm + JWKSerializable
+    # -----------------------------------------------------------------------
+
+    class ECAlgorithm(Algorithm, JWKSerializable):
         """
-        Performs signing and verification operations using
-        ECDSA and the specified hash function
+        Signs and verifies using ECDSA and the specified hash function.
         """
 
         SHA256: ClassVar[type[hashes.HashAlgorithm]] = hashes.SHA256
@@ -593,6 +573,14 @@ if has_crypto:
             get_args(Union[EllipticCurvePrivateKey, EllipticCurvePublicKey]),
         )
 
+        # OCP: adding a curve = one dict entry, no method edits required.
+        _CURVE_MAP: ClassVar[dict[str, tuple[type[EllipticCurve], int]]] = {
+            "P-256":     (SECP256R1, 32),
+            "P-384":     (SECP384R1, 48),
+            "P-521":     (SECP521R1, 66),
+            "secp256k1": (SECP256K1, 32),
+        }
+
         def __init__(
             self,
             hash_alg: type[hashes.HashAlgorithm],
@@ -602,14 +590,13 @@ if has_crypto:
             self.expected_curve = expected_curve
 
         def _validate_curve(self, key: AllowedECKeys) -> None:
-            """Validate that the key's curve matches the expected curve."""
+            """Raise if the key's curve does not match the expected curve."""
             if self.expected_curve is None:
                 return
-
             if not isinstance(key.curve, self.expected_curve):
                 raise InvalidKeyError(
-                    f"The key's curve '{key.curve.name}' does not match the expected "
-                    f"curve '{self.expected_curve.name}' for this algorithm"
+                    f"The key's curve '{key.curve.name}' does not match the "
+                    f"expected curve '{self.expected_curve.name}' for this algorithm"
                 )
 
         def prepare_key(self, key: AllowedECKeys | str | bytes) -> AllowedECKeys:
@@ -622,17 +609,11 @@ if has_crypto:
                 raise TypeError("Expecting a PEM-formatted key.")
 
             key_bytes = force_bytes(key)
-
-            # Attempt to load key. We don't know if it's
-            # a Signing Key or a Verifying Key, so we try
-            # the Verifying Key first.
             try:
                 if key_bytes.startswith(b"ecdsa-sha2-"):
                     public_key: PublicKeyTypes = load_ssh_public_key(key_bytes)
                 else:
                     public_key = load_pem_public_key(key_bytes)
-
-                # Explicit check the key to prevent confusing errors from cryptography
                 self.check_crypto_key_type(public_key)
                 ec_public_key = cast(EllipticCurvePublicKey, public_key)
                 self._validate_curve(ec_public_key)
@@ -645,16 +626,15 @@ if has_crypto:
                 return ec_private_key
 
         def sign(self, msg: bytes, key: EllipticCurvePrivateKey) -> bytes:
-            der_sig = key.sign(msg, ECDSA(self.hash_alg()))
-
-            return der_to_raw_signature(der_sig, key.curve)
+            return der_to_raw_signature(
+                key.sign(msg, ECDSA(self.hash_alg())), key.curve
+            )
 
         def verify(self, msg: bytes, key: AllowedECKeys, sig: bytes) -> bool:
             try:
                 der_sig = raw_to_der_signature(sig, key.curve)
             except ValueError:
                 return False
-
             try:
                 public_key = (
                     key.public_key()
@@ -672,7 +652,9 @@ if has_crypto:
 
         @overload
         @staticmethod
-        def to_jwk(key_obj: AllowedECKeys, as_dict: Literal[False] = False) -> str: ...
+        def to_jwk(
+            key_obj: AllowedECKeys, as_dict: Literal[False] = False
+        ) -> str: ...
 
         @staticmethod
         def to_jwk(key_obj: AllowedECKeys, as_dict: bool = False) -> JWKDict | str:
@@ -683,27 +665,26 @@ if has_crypto:
             else:
                 raise InvalidKeyError("Not a public or private key")
 
-            if isinstance(key_obj.curve, SECP256R1):
-                crv = "P-256"
-            elif isinstance(key_obj.curve, SECP384R1):
-                crv = "P-384"
-            elif isinstance(key_obj.curve, SECP521R1):
-                crv = "P-521"
-            elif isinstance(key_obj.curve, SECP256K1):
-                crv = "secp256k1"
-            else:
+            # Reverse-lookup curve name from _CURVE_MAP
+            crv = next(
+                (
+                    name
+                    for name, (cls, _) in ECAlgorithm._CURVE_MAP.items()
+                    if isinstance(key_obj.curve, cls)
+                ),
+                None,
+            )
+            if crv is None:
                 raise InvalidKeyError(f"Invalid curve: {key_obj.curve}")
 
             obj: dict[str, Any] = {
                 "kty": "EC",
                 "crv": crv,
                 "x": to_base64url_uint(
-                    public_numbers.x,
-                    bit_length=key_obj.curve.key_size,
+                    public_numbers.x, bit_length=key_obj.curve.key_size
                 ).decode(),
                 "y": to_base64url_uint(
-                    public_numbers.y,
-                    bit_length=key_obj.curve.key_size,
+                    public_numbers.y, bit_length=key_obj.curve.key_size
                 ).decode(),
             }
 
@@ -713,92 +694,98 @@ if has_crypto:
                     bit_length=key_obj.curve.key_size,
                 ).decode()
 
-            if as_dict:
-                return obj
-            else:
-                return json.dumps(obj)
+            return obj if as_dict else json.dumps(obj)
+
+        # -- from_jwk helpers -----------------------------------------------
 
         @staticmethod
-        def from_jwk(jwk: str | JWKDict) -> AllowedECKeys:
+        def _parse_ec_jwk_obj(jwk: str | JWKDict) -> JWKDict:
+            """Parse and type-check the raw JWK input."""
             try:
                 if isinstance(jwk, str):
-                    obj = json.loads(jwk)
-                elif isinstance(jwk, dict):
-                    obj = jwk
-                else:
-                    raise ValueError
+                    return json.loads(jwk)
+                if isinstance(jwk, dict):
+                    return jwk
+                raise ValueError
             except ValueError:
                 raise InvalidKeyError("Key is not valid JSON") from None
 
-            if obj.get("kty") != "EC":
-                raise InvalidKeyError("Not an Elliptic curve key") from None
+        @staticmethod
+        def _resolve_ec_curve(
+            curve_name: str | None, x: bytes, y: bytes
+        ) -> EllipticCurve:
+            """Resolve curve name → instance, validating coordinate lengths."""
+            if curve_name not in ECAlgorithm._CURVE_MAP:
+                raise InvalidKeyError(f"Invalid curve: {curve_name}")
+            curve_cls, expected_len = ECAlgorithm._CURVE_MAP[curve_name]
+            if len(x) != expected_len or len(y) != expected_len:
+                raise InvalidKeyError(
+                    f"Coords should be {expected_len} bytes for curve {curve_name}"
+                )
+            return curve_cls()
 
-            if "x" not in obj or "y" not in obj:
-                raise InvalidKeyError("Not an Elliptic curve key") from None
-
-            x = base64url_decode(obj.get("x"))
-            y = base64url_decode(obj.get("y"))
-
-            curve = obj.get("crv")
-            curve_obj: EllipticCurve
-
-            if curve == "P-256":
-                if len(x) == len(y) == 32:
-                    curve_obj = SECP256R1()
-                else:
-                    raise InvalidKeyError(
-                        "Coords should be 32 bytes for curve P-256"
-                    ) from None
-            elif curve == "P-384":
-                if len(x) == len(y) == 48:
-                    curve_obj = SECP384R1()
-                else:
-                    raise InvalidKeyError(
-                        "Coords should be 48 bytes for curve P-384"
-                    ) from None
-            elif curve == "P-521":
-                if len(x) == len(y) == 66:
-                    curve_obj = SECP521R1()
-                else:
-                    raise InvalidKeyError(
-                        "Coords should be 66 bytes for curve P-521"
-                    ) from None
-            elif curve == "secp256k1":
-                if len(x) == len(y) == 32:
-                    curve_obj = SECP256K1()
-                else:
-                    raise InvalidKeyError(
-                        "Coords should be 32 bytes for curve secp256k1"
-                    )
-            else:
-                raise InvalidKeyError(f"Invalid curve: {curve}")
-
-            public_numbers = EllipticCurvePublicNumbers(
+        @staticmethod
+        def _build_ec_public_numbers(
+            x: bytes, y: bytes, curve: EllipticCurve
+        ) -> EllipticCurvePublicNumbers:
+            """Construct EllipticCurvePublicNumbers from raw coordinate bytes."""
+            return EllipticCurvePublicNumbers(
                 x=int.from_bytes(x, byteorder="big"),
                 y=int.from_bytes(y, byteorder="big"),
-                curve=curve_obj,
+                curve=curve,
             )
 
-            if "d" not in obj:
-                return public_numbers.public_key()
-
+        @staticmethod
+        def _build_ec_private_key(
+            obj: JWKDict,
+            public_numbers: EllipticCurvePublicNumbers,
+            coord_len: int,
+            curve_name: str,
+        ) -> EllipticCurvePrivateKey:
+            """Construct a private key, validating the scalar d length."""
             d = base64url_decode(obj.get("d"))
-            if len(d) != len(x):
+            if len(d) != coord_len:
                 raise InvalidKeyError(
-                    "D should be {} bytes for curve {}", len(x), curve
+                    f"D should be {coord_len} bytes for curve {curve_name}"
                 )
-
             return EllipticCurvePrivateNumbers(
                 int.from_bytes(d, byteorder="big"), public_numbers
             ).private_key()
 
+        @staticmethod
+        def from_jwk(jwk: str | JWKDict) -> AllowedECKeys:
+            """Deserialise an EC key from a JWK string or dict."""
+            obj = ECAlgorithm._parse_ec_jwk_obj(jwk)
+
+            if obj.get("kty") != "EC":
+                raise InvalidKeyError("Not an Elliptic curve key")
+            if "x" not in obj or "y" not in obj:
+                raise InvalidKeyError("Not an Elliptic curve key")
+
+            x = base64url_decode(obj.get("x"))
+            y = base64url_decode(obj.get("y"))
+            curve_name = obj.get("crv")
+
+            curve = ECAlgorithm._resolve_ec_curve(curve_name, x, y)
+            public_numbers = ECAlgorithm._build_ec_public_numbers(x, y, curve)
+
+            if "d" not in obj:
+                return public_numbers.public_key()
+
+            _, expected_len = ECAlgorithm._CURVE_MAP[curve_name]
+            return ECAlgorithm._build_ec_private_key(
+                obj, public_numbers, expected_len, curve_name
+            )
+
+    # -----------------------------------------------------------------------
+    # RSAPSSAlgorithm — inherits RSAAlgorithm (which already has JWKSerializable)
+    # -----------------------------------------------------------------------
+
     class RSAPSSAlgorithm(RSAAlgorithm):
-        """
-        Performs a signature using RSASSA-PSS with MGF1
-        """
+        """Signs and verifies using RSASSA-PSS with MGF1."""
 
         def sign(self, msg: bytes, key: RSAPrivateKey) -> bytes:
-            signature: bytes = key.sign(
+            return key.sign(
                 msg,
                 padding.PSS(
                     mgf=padding.MGF1(self.hash_alg()),
@@ -806,13 +793,11 @@ if has_crypto:
                 ),
                 self.hash_alg(),
             )
-            return signature
 
         def verify(self, msg: bytes, key: RSAPublicKey, sig: bytes) -> bool:
             try:
                 key.verify(
-                    sig,
-                    msg,
+                    sig, msg,
                     padding.PSS(
                         mgf=padding.MGF1(self.hash_alg()),
                         salt_length=self.hash_alg().digest_size,
@@ -823,24 +808,33 @@ if has_crypto:
             except InvalidSignature:
                 return False
 
-    class OKPAlgorithm(Algorithm):
-        """
-        Performs signing and verification operations using EdDSA
+    # -----------------------------------------------------------------------
+    # OKPAlgorithm — inherits Algorithm + JWKSerializable
+    # OCP: _CURVE_MAP replaces repeated if/elif curve checks
+    # -----------------------------------------------------------------------
 
-        This class requires ``cryptography>=2.6`` to be installed.
+    class OKPAlgorithm(Algorithm, JWKSerializable):
+        """
+        Signs and verifies using EdDSA (Ed25519 / Ed448).
+
+        Requires ``cryptography >= 2.6``.
         """
 
         _crypto_key_types = cast(
             tuple[type[AllowedKeys], ...],
             get_args(
                 Union[
-                    Ed25519PrivateKey,
-                    Ed25519PublicKey,
-                    Ed448PrivateKey,
-                    Ed448PublicKey,
+                    Ed25519PrivateKey, Ed25519PublicKey,
+                    Ed448PrivateKey,   Ed448PublicKey,
                 ]
             ),
         )
+
+        # OCP: maps curve name → (public-key class, private-key class)
+        _CURVE_MAP: ClassVar[dict[str, tuple[type, type]]] = {
+            "Ed25519": (Ed25519PublicKey, Ed25519PrivateKey),
+            "Ed448":   (Ed448PublicKey,   Ed448PrivateKey),
+        }
 
         def __init__(self, **kwargs: Any) -> None:
             pass
@@ -858,52 +852,35 @@ if has_crypto:
                 loaded_key = load_pem_public_key(key_bytes)
             elif "-----BEGIN PRIVATE" in key_str:
                 loaded_key = load_pem_private_key(key_bytes, password=None)
-            elif key_str[0:4] == "ssh-":
+            elif key_str[:4] == "ssh-":
                 loaded_key = load_ssh_public_key(key_bytes)
             else:
                 raise InvalidKeyError("Not a public or private key")
 
-            # Explicit check the key to prevent confusing errors from cryptography
             self.check_crypto_key_type(loaded_key)
             return cast("AllowedOKPKeys", loaded_key)
 
         def sign(
             self, msg: str | bytes, key: Ed25519PrivateKey | Ed448PrivateKey
         ) -> bytes:
-            """
-            Sign a message ``msg`` using the EdDSA private key ``key``
-            :param str|bytes msg: Message to sign
-            :param Ed25519PrivateKey}Ed448PrivateKey key: A :class:`.Ed25519PrivateKey`
-                or :class:`.Ed448PrivateKey` isinstance
-            :return bytes signature: The signature, as bytes
-            """
+            """Sign *msg* using the EdDSA private *key*."""
             msg_bytes = msg.encode("utf-8") if isinstance(msg, str) else msg
-            signature: bytes = key.sign(msg_bytes)
-            return signature
+            return key.sign(msg_bytes)
 
         def verify(
             self, msg: str | bytes, key: AllowedOKPKeys, sig: str | bytes
         ) -> bool:
-            """
-            Verify a given ``msg`` against a signature ``sig`` using the EdDSA key ``key``
-
-            :param str|bytes sig: EdDSA signature to check ``msg`` against
-            :param str|bytes msg: Message to sign
-            :param Ed25519PrivateKey|Ed25519PublicKey|Ed448PrivateKey|Ed448PublicKey key:
-                A private or public EdDSA key instance
-            :return bool verified: True if signature is valid, False if not.
-            """
+            """Verify *sig* against *msg* using the EdDSA *key*."""
             try:
                 msg_bytes = msg.encode("utf-8") if isinstance(msg, str) else msg
                 sig_bytes = sig.encode("utf-8") if isinstance(sig, str) else sig
-
                 public_key = (
                     key.public_key()
                     if isinstance(key, (Ed25519PrivateKey, Ed448PrivateKey))
                     else key
                 )
                 public_key.verify(sig_bytes, msg_bytes)
-                return True  # If no exception was raised, the signature is valid.
+                return True
             except InvalidSignature:
                 return False
 
@@ -913,27 +890,21 @@ if has_crypto:
 
         @overload
         @staticmethod
-        def to_jwk(key: AllowedOKPKeys, as_dict: Literal[False] = False) -> str: ...
+        def to_jwk(
+            key: AllowedOKPKeys, as_dict: Literal[False] = False
+        ) -> str: ...
 
         @staticmethod
         def to_jwk(key: AllowedOKPKeys, as_dict: bool = False) -> JWKDict | str:
             if isinstance(key, (Ed25519PublicKey, Ed448PublicKey)):
-                x = key.public_bytes(
-                    encoding=Encoding.Raw,
-                    format=PublicFormat.Raw,
-                )
+                x = key.public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw)
                 crv = "Ed25519" if isinstance(key, Ed25519PublicKey) else "Ed448"
-
                 obj = {
                     "x": base64url_encode(force_bytes(x)).decode(),
                     "kty": "OKP",
                     "crv": crv,
                 }
-
-                if as_dict:
-                    return obj
-                else:
-                    return json.dumps(obj)
+                return obj if as_dict else json.dumps(obj)
 
             if isinstance(key, (Ed25519PrivateKey, Ed448PrivateKey)):
                 d = key.private_bytes(
@@ -941,12 +912,9 @@ if has_crypto:
                     format=PrivateFormat.Raw,
                     encryption_algorithm=NoEncryption(),
                 )
-
                 x = key.public_key().public_bytes(
-                    encoding=Encoding.Raw,
-                    format=PublicFormat.Raw,
+                    encoding=Encoding.Raw, format=PublicFormat.Raw
                 )
-
                 crv = "Ed25519" if isinstance(key, Ed25519PrivateKey) else "Ed448"
                 obj = {
                     "x": base64url_encode(force_bytes(x)).decode(),
@@ -954,22 +922,16 @@ if has_crypto:
                     "kty": "OKP",
                     "crv": crv,
                 }
-
-                if as_dict:
-                    return obj
-                else:
-                    return json.dumps(obj)
+                return obj if as_dict else json.dumps(obj)
 
             raise InvalidKeyError("Not a public or private key")
 
         @staticmethod
         def from_jwk(jwk: str | JWKDict) -> AllowedOKPKeys:
+            """Deserialise an OKP key from a JWK string or dict."""
             try:
-                if isinstance(jwk, str):
-                    obj = json.loads(jwk)
-                elif isinstance(jwk, dict):
-                    obj = jwk
-                else:
+                obj = json.loads(jwk) if isinstance(jwk, str) else jwk
+                if not isinstance(obj, dict):
                     raise ValueError
             except ValueError:
                 raise InvalidKeyError("Key is not valid JSON") from None
@@ -978,21 +940,19 @@ if has_crypto:
                 raise InvalidKeyError("Not an Octet Key Pair")
 
             curve = obj.get("crv")
-            if curve != "Ed25519" and curve != "Ed448":
+            if curve not in OKPAlgorithm._CURVE_MAP:
                 raise InvalidKeyError(f"Invalid curve: {curve}")
 
             if "x" not in obj:
                 raise InvalidKeyError('OKP should have "x" parameter')
+
             x = base64url_decode(obj.get("x"))
+            pub_cls, priv_cls = OKPAlgorithm._CURVE_MAP[curve]
 
             try:
                 if "d" not in obj:
-                    if curve == "Ed25519":
-                        return Ed25519PublicKey.from_public_bytes(x)
-                    return Ed448PublicKey.from_public_bytes(x)
+                    return pub_cls.from_public_bytes(x)
                 d = base64url_decode(obj.get("d"))
-                if curve == "Ed25519":
-                    return Ed25519PrivateKey.from_private_bytes(d)
-                return Ed448PrivateKey.from_private_bytes(d)
+                return priv_cls.from_private_bytes(d)
             except ValueError as err:
                 raise InvalidKeyError("Invalid key parameter") from err

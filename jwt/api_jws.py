@@ -43,7 +43,6 @@ class PyJWS:
             set(algorithms) if algorithms is not None else set(self._algorithms)
         )
 
-        # Remove algorithms that aren't on the whitelist
         for key in list(self._algorithms.keys()):
             if key not in self._valid_algs:
                 del self._algorithms[key]
@@ -59,10 +58,6 @@ class PyJWS:
     def register_algorithm(self, alg_id: str, alg_obj: Algorithm) -> None:
         """
         Registers a new Algorithm for use when creating and verifying tokens.
-
-        :param str alg_id: the ID of the Algorithm
-        :param alg_obj: the Algorithm object
-        :type alg_obj: Algorithm
         """
         if alg_id in self._algorithms:
             raise ValueError("Algorithm already has a handler.")
@@ -75,9 +70,7 @@ class PyJWS:
 
     def unregister_algorithm(self, alg_id: str) -> None:
         """
-        Unregisters an Algorithm for use when creating and verifying tokens
-        :param str alg_id: the ID of the Algorithm
-        :raises KeyError: if algorithm is not registered.
+        Unregisters an Algorithm for use when creating and verifying tokens.
         """
         if alg_id not in self._algorithms:
             raise KeyError(
@@ -91,22 +84,12 @@ class PyJWS:
     def get_algorithms(self) -> list[str]:
         """
         Returns a list of supported values for the `alg` parameter.
-
-        :rtype: list[str]
         """
         return list(self._valid_algs)
 
     def get_algorithm_by_name(self, alg_name: str) -> Algorithm:
         """
         For a given string name, return the matching Algorithm object.
-
-        Example usage:
-        >>> jws_obj = PyJWS()
-        >>> jws_obj.get_algorithm_by_name("RS256")
-
-        :param alg_name: The name of the algorithm to retrieve
-        :type alg_name: str
-        :rtype: Algorithm
         """
         try:
             return self._algorithms[alg_name]
@@ -116,6 +99,11 @@ class PyJWS:
                     f"Algorithm '{alg_name}' could not be found. Do you have cryptography installed?"
                 ) from e
             raise NotImplementedError("Algorithm not supported") from e
+
+    # -------------------------------------------------------------------------
+    # Refactored: encode broken into focused helper methods
+    # Original method had complexity C(17) — mixed responsibilities
+    # -------------------------------------------------------------------------
 
     def encode(
         self,
@@ -127,33 +115,68 @@ class PyJWS:
         is_payload_detached: bool = False,
         sort_headers: bool = True,
     ) -> str:
-        segments: list[bytes] = []
+        algorithm_ = self._resolve_algorithm(key, algorithm)
+        algorithm_, is_payload_detached = self._apply_header_overrides(
+            headers, algorithm_, is_payload_detached
+        )
+        header = self._build_header(
+            algorithm_, headers, is_payload_detached, json_encoder, sort_headers
+        )
+        segments = self._build_segments(payload, header, is_payload_detached)
+        signing_input = b".".join(segments)
+        key = self._prepare_key(key, algorithm_)
+        signature = self._sign(signing_input, key, algorithm_)
+        segments.append(base64url_encode(signature))
 
-        # declare a new var to narrow the type for type checkers
+        if is_payload_detached:
+            segments[1] = b""
+        return b".".join(segments).decode("utf-8")
+
+    def _resolve_algorithm(
+        self,
+        key: AllowedPrivateKeys | PyJWK | str | bytes,
+        algorithm: str | None,
+    ) -> str:
+        """Resolves the algorithm to use based on key and algorithm parameter."""
         if algorithm is _ALGORITHM_UNSET:
             if isinstance(key, PyJWK):
-                algorithm_ = key.algorithm_name
-            else:
-                algorithm_ = "HS256"
+                return key.algorithm_name
+            return "HS256"
         elif algorithm is None:
             if isinstance(key, PyJWK):
-                algorithm_ = key.algorithm_name
-            else:
-                algorithm_ = "none"
-        else:
-            algorithm_ = algorithm
+                return key.algorithm_name
+            return "none"
+        return algorithm
 
-        # Prefer headers values if present to function parameters.
-        if headers:
-            headers_alg = headers.get("alg")
-            if headers_alg:
-                algorithm_ = headers["alg"]
+    def _apply_header_overrides(
+        self,
+        headers: dict[str, Any] | None,
+        algorithm_: str,
+        is_payload_detached: bool,
+    ) -> tuple[str, bool]:
+        """Applies any algorithm or b64 overrides from headers."""
+        if not headers:
+            return algorithm_, is_payload_detached
 
-            headers_b64 = headers.get("b64")
-            if headers_b64 is False:
-                is_payload_detached = True
+        headers_alg = headers.get("alg")
+        if headers_alg:
+            algorithm_ = headers_alg
 
-        # Header
+        headers_b64 = headers.get("b64")
+        if headers_b64 is False:
+            is_payload_detached = True
+
+        return algorithm_, is_payload_detached
+
+    def _build_header(
+        self,
+        algorithm_: str,
+        headers: dict[str, Any] | None,
+        is_payload_detached: bool,
+        json_encoder: type[json.JSONEncoder] | None,
+        sort_headers: bool,
+    ) -> bytes:
+        """Builds and encodes the JWT header."""
         header: dict[str, Any] = {"typ": self.header_typ, "alg": algorithm_}
 
         if headers:
@@ -166,24 +189,38 @@ class PyJWS:
         if is_payload_detached:
             header["b64"] = False
         elif "b64" in header:
-            # True is the standard value for b64, so no need for it
             del header["b64"]
 
-        json_header = json.dumps(
-            header, separators=(",", ":"), cls=json_encoder, sort_keys=sort_headers
+        return json.dumps(
+            header,
+            separators=(",", ":"),
+            cls=json_encoder,
+            sort_keys=sort_headers,
         ).encode()
 
-        segments.append(base64url_encode(json_header))
+    def _build_segments(
+        self,
+        payload: bytes,
+        header: bytes,
+        is_payload_detached: bool,
+    ) -> list[bytes]:
+        """Builds the initial header and payload segments."""
+        segments: list[bytes] = []
+        segments.append(base64url_encode(header))
 
         if is_payload_detached:
-            msg_payload = payload
+            segments.append(payload)
         else:
-            msg_payload = base64url_encode(payload)
-        segments.append(msg_payload)
+            segments.append(base64url_encode(payload))
 
-        # Segments
-        signing_input = b".".join(segments)
+        return segments
 
+    def _prepare_key(
+        self,
+        key: AllowedPrivateKeys | PyJWK | str | bytes,
+        algorithm_: str,
+    ) -> Any:
+        """Prepares and validates the signing key."""
         alg_obj = self.get_algorithm_by_name(algorithm_)
         if isinstance(key, PyJWK):
             key = key.key
@@ -195,17 +232,17 @@ class PyJWS:
                 raise InvalidKeyError(key_length_msg)
             else:
                 warnings.warn(key_length_msg, InsecureKeyLengthWarning, stacklevel=2)
+        return key
 
-        signature = alg_obj.sign(signing_input, key)
-
-        segments.append(base64url_encode(signature))
-
-        # Don't put the payload content inside the encoded token when detached
-        if is_payload_detached:
-            segments[1] = b""
-        encoded_string = b".".join(segments)
-
-        return encoded_string.decode("utf-8")
+    def _sign(
+        self,
+        signing_input: bytes,
+        key: Any,
+        algorithm_: str,
+    ) -> bytes:
+        """Signs the input and returns the signature."""
+        alg_obj = self.get_algorithm_by_name(algorithm_)
+        return alg_obj.sign(signing_input, key)
 
     def decode_complete(
         self,
@@ -281,14 +318,13 @@ class PyJWS:
         return decoded["payload"]
 
     def get_unverified_header(self, jwt: str | bytes) -> dict[str, Any]:
-        """Returns back the JWT header parameters as a `dict`
+        """Returns back the JWT header parameters as a dict.
 
         Note: The signature is not verified so the header parameters
-        should not be fully trusted until signature verification is complete
+        should not be fully trusted until signature verification is complete.
         """
         headers = self._load(jwt)[2]
         self._validate_headers(headers)
-
         return headers
 
     def _load(self, jwt: str | bytes) -> tuple[bytes, bytes, dict[str, Any], bytes]:
@@ -367,7 +403,6 @@ class PyJWS:
         if not alg_obj.verify(signing_input, prepared_key, signature):
             raise InvalidSignatureError("Signature verification failed")
 
-    # Extensions that PyJWT actually understands and supports
     _supported_crit: set[str] = {"b64"}
 
     def _validate_headers(
