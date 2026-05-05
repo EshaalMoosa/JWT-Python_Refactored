@@ -1,3 +1,18 @@
+"""
+jwt/api_jws.py
+--------------
+JSON Web Signature (JWS) implementation.
+
+Design rationale
+~~~~~~~~~~~~~~~~
+Header validation is now fully delegated to
+:class:`~jwt.header_validator.HeaderValidatorRegistry`, satisfying the
+Open-Closed Principle (D03): adding support for a new JWS header
+parameter requires only registering a new
+:class:`~jwt.header_validator.BaseHeaderValidator` subclass — ``PyJWS``
+itself is never modified.
+"""
+
 from __future__ import annotations
 
 import binascii
@@ -20,8 +35,9 @@ from .exceptions import (
     InvalidSignatureError,
     InvalidTokenError,
 )
+from .headervalidator import BaseHeaderValidator, HeaderValidatorRegistry
 from .utils import base64url_decode, base64url_encode
-from .warnings import InsecureKeyLengthWarning, RemovedInPyjwt3Warning
+from .warnings import InsecureKeyLengthWarning, warn_deprecated_kwargs
 
 if TYPE_CHECKING:
     from .algorithms import AllowedPrivateKeys, AllowedPublicKeys
@@ -31,6 +47,8 @@ _ALGORITHM_UNSET = object()
 
 
 class PyJWS:
+    """Low-level JSON Web Signature encoding and decoding."""
+
     header_typ = "JWT"
 
     def __init__(
@@ -51,8 +69,13 @@ class PyJWS:
         if options is not None:
             self.options = {**self.options, **options}
 
+        # OCP (D03): header validation delegated to registry.
+        # Register new header validators here without touching PyJWS logic.
+        self._header_registry = HeaderValidatorRegistry()
+
     @staticmethod
     def _get_default_options() -> SigOptions:
+        """Return the default JWS-level options."""
         return {"verify_signature": True, "enforce_minimum_key_length": False}
 
     def register_algorithm(self, alg_id: str, alg_obj: Algorithm) -> None:
@@ -96,9 +119,22 @@ class PyJWS:
         except KeyError as e:
             if not has_crypto and alg_name in requires_cryptography:
                 raise NotImplementedError(
-                    f"Algorithm '{alg_name}' could not be found. Do you have cryptography installed?"
+                    f"Algorithm '{alg_name}' could not be found. "
+                    "Do you have cryptography installed?"
                 ) from e
             raise NotImplementedError("Algorithm not supported") from e
+
+    def register_header_validator(self, validator: BaseHeaderValidator) -> None:
+        """
+        Register a custom header validator with the header registry.
+
+        This is the public OCP extension point for D03 — add support for
+        a new JWS header parameter without modifying ``PyJWS``.
+
+        :param validator: A :class:`~jwt.header_validator.BaseHeaderValidator`
+            instance.
+        """
+        self._header_registry.register(validator)
 
     # -------------------------------------------------------------------------
     # Refactored: encode broken into focused helper methods
@@ -115,6 +151,7 @@ class PyJWS:
         is_payload_detached: bool = False,
         sort_headers: bool = True,
     ) -> str:
+        """Sign *payload* and return a compact JWS token string."""
         algorithm_ = self._resolve_algorithm(key, algorithm)
         algorithm_, is_payload_detached = self._apply_header_overrides(
             headers, algorithm_, is_payload_detached
@@ -137,12 +174,12 @@ class PyJWS:
         key: AllowedPrivateKeys | PyJWK | str | bytes,
         algorithm: str | None,
     ) -> str:
-        """Resolves the algorithm to use based on key and algorithm parameter."""
+        """Resolve the algorithm to use based on key and algorithm parameter."""
         if algorithm is _ALGORITHM_UNSET:
             if isinstance(key, PyJWK):
                 return key.algorithm_name
             return "HS256"
-        elif algorithm is None:
+        if algorithm is None:
             if isinstance(key, PyJWK):
                 return key.algorithm_name
             return "none"
@@ -154,7 +191,7 @@ class PyJWS:
         algorithm_: str,
         is_payload_detached: bool,
     ) -> tuple[str, bool]:
-        """Applies any algorithm or b64 overrides from headers."""
+        """Apply any algorithm or b64 overrides from headers."""
         if not headers:
             return algorithm_, is_payload_detached
 
@@ -176,7 +213,7 @@ class PyJWS:
         json_encoder: type[json.JSONEncoder] | None,
         sort_headers: bool,
     ) -> bytes:
-        """Builds and encodes the JWT header."""
+        """Build and encode the JWT header."""
         header: dict[str, Any] = {"typ": self.header_typ, "alg": algorithm_}
 
         if headers:
@@ -204,7 +241,7 @@ class PyJWS:
         header: bytes,
         is_payload_detached: bool,
     ) -> list[bytes]:
-        """Builds the initial header and payload segments."""
+        """Build the initial header and payload segments."""
         segments: list[bytes] = []
         segments.append(base64url_encode(header))
 
@@ -220,7 +257,7 @@ class PyJWS:
         key: AllowedPrivateKeys | PyJWK | str | bytes,
         algorithm_: str,
     ) -> Any:
-        """Prepares and validates the signing key."""
+        """Prepare and validate the signing key."""
         alg_obj = self.get_algorithm_by_name(algorithm_)
         if isinstance(key, PyJWK):
             key = key.key
@@ -230,8 +267,7 @@ class PyJWS:
         if key_length_msg:
             if self.options.get("enforce_minimum_key_length", False):
                 raise InvalidKeyError(key_length_msg)
-            else:
-                warnings.warn(key_length_msg, InsecureKeyLengthWarning, stacklevel=2)
+            warnings.warn(key_length_msg, InsecureKeyLengthWarning, stacklevel=2)
         return key
 
     def _sign(
@@ -240,7 +276,7 @@ class PyJWS:
         key: Any,
         algorithm_: str,
     ) -> bytes:
-        """Signs the input and returns the signature."""
+        """Sign the input and return the raw signature bytes."""
         alg_obj = self.get_algorithm_by_name(algorithm_)
         return alg_obj.sign(signing_input, key)
 
@@ -253,14 +289,13 @@ class PyJWS:
         detached_payload: bytes | None = None,
         **kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        if kwargs:
-            warnings.warn(
-                "passing additional kwargs to decode_complete() is deprecated "
-                "and will be removed in pyjwt version 3. "
-                f"Unsupported kwargs: {tuple(kwargs.keys())}",
-                RemovedInPyjwt3Warning,
-                stacklevel=2,
-            )
+        """
+        Verify the JWS signature and return all decoded parts.
+
+        :returns: Dict with keys ``"payload"``, ``"header"``, ``"signature"``.
+        """
+        warn_deprecated_kwargs("decode_complete", kwargs)
+
         merged_options: SigOptions
         if options is None:
             merged_options = self.options
@@ -271,7 +306,8 @@ class PyJWS:
 
         if verify_signature and not algorithms and not isinstance(key, PyJWK):
             raise DecodeError(
-                'It is required that you pass in a value for the "algorithms" argument when calling decode().'
+                'It is required that you pass in a value for the "algorithms" '
+                "argument when calling decode()."
             )
 
         payload, signing_input, header, signature = self._load(jwt)
@@ -281,7 +317,9 @@ class PyJWS:
         if header.get("b64", True) is False:
             if detached_payload is None:
                 raise DecodeError(
-                    'It is required that you pass in a value for the "detached_payload" argument to decode a message having the b64 header set to false.'
+                    'It is required that you pass in a value for the '
+                    '"detached_payload" argument to decode a message having '
+                    "the b64 header set to false."
                 )
             payload = detached_payload
             signing_input = b".".join([signing_input.rsplit(b".", 1)[0], payload])
@@ -304,21 +342,16 @@ class PyJWS:
         detached_payload: bytes | None = None,
         **kwargs: dict[str, Any],
     ) -> Any:
-        if kwargs:
-            warnings.warn(
-                "passing additional kwargs to decode() is deprecated "
-                "and will be removed in pyjwt version 3. "
-                f"Unsupported kwargs: {tuple(kwargs.keys())}",
-                RemovedInPyjwt3Warning,
-                stacklevel=2,
-            )
+        """Verify the JWS signature and return the raw payload bytes."""
+        warn_deprecated_kwargs("decode", kwargs)
+
         decoded = self.decode_complete(
             jwt, key, algorithms, options, detached_payload=detached_payload
         )
         return decoded["payload"]
 
     def get_unverified_header(self, jwt: str | bytes) -> dict[str, Any]:
-        """Returns back the JWT header parameters as a dict.
+        """Return the JWT header parameters as a dict without verifying the signature.
 
         Note: The signature is not verified so the header parameters
         should not be fully trusted until signature verification is complete.
@@ -328,6 +361,7 @@ class PyJWS:
         return headers
 
     def _load(self, jwt: str | bytes) -> tuple[bytes, bytes, dict[str, Any], bytes]:
+        """Parse a compact JWS token into its constituent parts."""
         if isinstance(jwt, str):
             jwt = jwt.encode("utf-8")
 
@@ -373,6 +407,7 @@ class PyJWS:
         key: AllowedPublicKeys | PyJWK | str | bytes = "",
         algorithms: Sequence[str] | None = None,
     ) -> None:
+        """Verify the JWS signature — raise on failure."""
         if algorithms is None and isinstance(key, PyJWK):
             algorithms = [key.algorithm_name]
         try:
@@ -397,39 +432,22 @@ class PyJWS:
         if key_length_msg:
             if self.options.get("enforce_minimum_key_length", False):
                 raise InvalidKeyError(key_length_msg)
-            else:
-                warnings.warn(key_length_msg, InsecureKeyLengthWarning, stacklevel=4)
+            warnings.warn(key_length_msg, InsecureKeyLengthWarning, stacklevel=4)
 
         if not alg_obj.verify(signing_input, prepared_key, signature):
             raise InvalidSignatureError("Signature verification failed")
 
-    _supported_crit: set[str] = {"b64"}
-
     def _validate_headers(
         self, headers: dict[str, Any], *, encoding: bool = False
     ) -> None:
-        if "kid" in headers:
-            self._validate_kid(headers["kid"])
-        if not encoding and "crit" in headers:
-            self._validate_crit(headers)
+        """
+        Delegate header validation to the registry.
 
-    def _validate_kid(self, kid: Any) -> None:
-        if not isinstance(kid, str):
-            raise InvalidTokenError("Key ID header parameter must be a string")
-
-    def _validate_crit(self, headers: dict[str, Any]) -> None:
-        crit = headers["crit"]
-        if not isinstance(crit, list) or len(crit) == 0:
-            raise InvalidTokenError("Invalid 'crit' header: must be a non-empty list")
-        for ext in crit:
-            if not isinstance(ext, str):
-                raise InvalidTokenError("Invalid 'crit' header: values must be strings")
-            if ext not in self._supported_crit:
-                raise InvalidTokenError(f"Unsupported critical extension: {ext}")
-            if ext not in headers:
-                raise InvalidTokenError(
-                    f"Critical extension '{ext}' is missing from headers"
-                )
+        OCP (D03): all header validation logic lives in registered
+        :class:`~jwt.header_validator.BaseHeaderValidator` subclasses.
+        Adding a new header type never requires modifying this method.
+        """
+        self._header_registry.validate(headers, encoding=encoding)
 
 
 _jws_global_obj = PyJWS()

@@ -9,11 +9,10 @@ Design rationale
 
 * Depends on ``JWSBackend`` (abstraction) not ``PyJWS`` directly — DIP.
 * All claim validation delegated to ``ClaimsValidator`` — SRP.
+* All option logic delegated to ``JWTOptions`` — SRP + Encapsulation (D04).
 * Deprecation warnings centralised in ``warn_deprecated_kwargs`` — DRY.
 * ``PyJWS`` injected via constructor — no protected-member patching.
-* ``_validate_iss`` kept as a thin wrapper on ``PyJWT`` for backwards
-  compatibility with the existing test suite, delegates to the public
-  ``ClaimsValidator.validate_iss`` — eliminating W0212.
+* ``_validate_iss`` kept as a thin wrapper for backwards compatibility.
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ from .api_jws import PyJWS, _ALGORITHM_UNSET, _jws_global_obj
 from .claims_validator import ClaimsValidator
 from .exceptions import DecodeError
 from .interfaces import JWSBackend
+from .options import JWTOptions
 from .warnings import warn_deprecated_kwargs
 
 if TYPE_CHECKING or bool(os.getenv("SPHINX_BUILD", "")):
@@ -63,56 +63,31 @@ class PyJWT:
         options: Options | None = None,
         jws_backend: JWSBackend | None = None,
     ) -> None:
-        self.options: FullOptions = self._get_default_options()
-        if options is not None:
-            self.options = self._merge_options(options)
+        # D04: all option logic encapsulated in JWTOptions
+        self._options_manager = JWTOptions(options)
+        self.options: FullOptions = self._options_manager.full_options
 
         # DIP: depend on JWSBackend abstraction, not PyJWS directly.
         self._jws: JWSBackend = jws_backend or PyJWS(
-            options=self._get_sig_options()
+            options=self._options_manager.sig_options()
         )
 
     # ------------------------------------------------------------------
-    # Options helpers
+    # Options helpers — thin wrappers that delegate to JWTOptions
     # ------------------------------------------------------------------
 
     @staticmethod
     def _get_default_options() -> FullOptions:
-        return {
-            "verify_signature": True,
-            "verify_exp": True,
-            "verify_nbf": True,
-            "verify_iat": True,
-            "verify_aud": True,
-            "verify_iss": True,
-            "verify_sub": True,
-            "verify_jti": True,
-            "require": [],
-            "strict_aud": False,
-            "enforce_minimum_key_length": False,
-        }
+        """Return a fresh copy of the default options dict."""
+        return JWTOptions._get_defaults()
 
     def _get_sig_options(self) -> SigOptions:
-        return {
-            "verify_signature": self.options["verify_signature"],
-            "enforce_minimum_key_length": self.options.get(
-                "enforce_minimum_key_length", False
-            ),
-        }
+        """Extract JWS-level options from the current instance options."""
+        return self._options_manager.sig_options()
 
     def _merge_options(self, options: Options | None = None) -> FullOptions:
-        if options is None:
-            return self.options
-
-        if not options.get("verify_signature", True):
-            options["verify_exp"] = options.get("verify_exp", False)
-            options["verify_nbf"] = options.get("verify_nbf", False)
-            options["verify_iat"] = options.get("verify_iat", False)
-            options["verify_aud"] = options.get("verify_aud", False)
-            options["verify_iss"] = options.get("verify_iss", False)
-            options["verify_sub"] = options.get("verify_sub", False)
-            options["verify_jti"] = options.get("verify_jti", False)
-        return {**self.options, **options}
+        """Merge *options* into the current defaults via JWTOptions."""
+        return self._options_manager.merge_with(options)
 
     # ------------------------------------------------------------------
     # Encode
@@ -197,7 +172,6 @@ class PyJWT:
         Identical to :meth:`decode` but returns a dict with keys
         ``"header"``, ``"payload"``, and ``"signature"``.
         """
-        # DRY: shared helper replaces the duplicated warn block
         warn_deprecated_kwargs("decode_complete", kwargs)
 
         if options is None:
@@ -215,7 +189,8 @@ class PyJWT:
                 stacklevel=2,
             )
 
-        merged_options = self._merge_options(options)
+        # D04: option merging delegated to JWTOptions
+        merged_options = self._options_manager.merge_with(options)
 
         sig_options: SigOptions = {"verify_signature": verify_signature}
         decoded = self._jws.decode_complete(
@@ -269,7 +244,6 @@ class PyJWT:
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Verify the ``jwt`` token signature and return the payload claims."""
-        # DRY: shared helper replaces the duplicated warn block
         warn_deprecated_kwargs("decode", kwargs)
 
         decoded = self.decode_complete(
